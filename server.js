@@ -147,6 +147,46 @@ app.use((req, res, next) => {
 
 app.use(express.json({ limit: '2mb' }));
 
+// ===== DRUŠTVENE MREŽE: čišćenje i provera unetog naloga ili linka =====
+// Vraća ispravan https link, ili null ako je polje prazno.
+// Baca grešku (sa porukom za korisnika) ako uneto nije ispravno.
+function normalizujMrezu(vrednost, mreza) {
+  let v = (vrednost || '').toString().trim();
+  if (!v) return null;
+  if (v.length > 200) throw new Error('Unos je predugačak');
+  const kaoLink = (s) => new URL(/^https?:\/\//i.test(s) ? s : 'https://' + s);
+
+  if (mreza === 'instagram') {
+    v = v.replace(/^@/, '');
+    if (/^(https?:\/\/|www\.|instagram\.com|instagr\.am)/i.test(v)) {
+      let u;
+      try { u = kaoLink(v); } catch (e) { throw new Error('Instagram link nije ispravan'); }
+      const host = u.hostname.toLowerCase().replace(/^www\./, '');
+      if (host !== 'instagram.com') throw new Error('Instagram link nije ispravan');
+      v = u.pathname.split('/').filter(Boolean)[0] || '';
+    }
+    if (!/^[A-Za-z0-9._]{1,30}$/.test(v)) throw new Error('Instagram nalog nije ispravan (npr. @lokalniplodovi)');
+    return 'https://www.instagram.com/' + v + '/';
+  }
+
+  // Facebook
+  if (/^(https?:\/\/|www\.|m\.|web\.|facebook\.com)/i.test(v)) {
+    let u;
+    try { u = kaoLink(v); } catch (e) { throw new Error('Facebook link nije ispravan'); }
+    const host = u.hostname.toLowerCase().replace(/^(www\.|m\.|web\.|mbasic\.)/, '');
+    if (host !== 'facebook.com') throw new Error('Facebook link nije ispravan');
+    const putanja = u.pathname.replace(/\/+$/, '');
+    if (putanja === '/profile.php') {
+      const id = u.searchParams.get('id') || '';
+      if (!/^\d{5,25}$/.test(id)) throw new Error('Facebook link nije ispravan');
+      return 'https://www.facebook.com/profile.php?id=' + id;
+    }
+    if (!putanja || !/^\/[A-Za-z0-9._\-\/]+$/.test(putanja)) throw new Error('Facebook link nije ispravan');
+    return 'https://www.facebook.com' + putanja;
+  }
+  if (!/^[A-Za-z0-9.\-]{3,50}$/.test(v)) throw new Error('Facebook stranica nije ispravna (nalepite link vaše stranice)');
+  return 'https://www.facebook.com/' + v;
+}
 function normalizeText(str) {
   if (!str) return '';
   return str
@@ -201,6 +241,12 @@ async function initDB() {
     await pool.query(`CREATE TABLE IF NOT EXISTS lista_zelja (id SERIAL PRIMARY KEY, user_id INTEGER NOT NULL, proizvod_id INTEGER NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, UNIQUE(user_id, proizvod_id))`);
     await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS lat NUMERIC`);
     await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS lng NUMERIC`);
+    // Društvene mreže prodavaca + saglasnost za objavu
+    await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS instagram TEXT`);
+    await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS facebook TEXT`);
+    await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS mreze_odgovor BOOLEAN DEFAULT FALSE`);
+    await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS saglasnost_objave BOOLEAN DEFAULT FALSE`);
+    await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS saglasnost_vreme TIMESTAMPTZ`);
 
     // ===== BLOG TABELA =====
     await pool.query(`CREATE TABLE IF NOT EXISTS blogovi (
@@ -491,7 +537,12 @@ app.post('/prijavi-klik-telefon', async (req, res) => {
 });
 
 app.post('/register', async (req, res) => {
-  const { ime, email, lozinka, telefon, lokacija, nise, opis } = req.body;
+  const { ime, email, lozinka, telefon, lokacija, nise, opis, instagram, facebook, saglasnost } = req.body;
+  let mrezeIg = null, mrezeFb = null;
+  try {
+    mrezeIg = normalizujMrezu(instagram, 'instagram');
+    mrezeFb = normalizujMrezu(facebook, 'facebook');
+  } catch (e) { return res.status(400).json({ error: e.message }); }
   if (!ime || !email || !lozinka || !telefon || !lokacija) return res.status(400).json({ error: 'Sva obavezna polja moraju biti popunjena' });
   try {
     const hashedPassword = await bcrypt.hash(lozinka, 10);
@@ -501,6 +552,17 @@ app.post('/register', async (req, res) => {
     );
     const userId = result.rows[0].id;
     const token = jwt.sign({ userId, email, tip: 'prodavac' }, JWT_SECRET, { expiresIn: '90d' });
+    try {
+      if (mrezeIg || mrezeFb || saglasnost === true) {
+        await pool.query(
+          `UPDATE users SET instagram = $1, facebook = $2, mreze_odgovor = $3::boolean,
+             saglasnost_objave = $4::boolean,
+             saglasnost_vreme = CASE WHEN $4::boolean THEN NOW() ELSE NULL END
+           WHERE id = $5`,
+          [mrezeIg, mrezeFb, !!(mrezeIg || mrezeFb), saglasnost === true, userId]
+        );
+      }
+    } catch (e) { console.error('Mreže pri registraciji:', e.message); }
     res.status(201).json({ message: 'Registracija uspešna', token, user: { id: userId, ime, email, tip: 'prodavac' } });
   } catch (err) {
     if (err.code === '23505') return res.status(409).json({ error: 'Email već postoji' });
@@ -606,13 +668,45 @@ app.get('/profile', async (req, res) => {
     const result = await pool.query('SELECT * FROM users WHERE id = $1', [decoded.userId]);
     const user = result.rows[0];
     if (!user) return res.status(404).json({ error: 'Korisnik nije pronađen' });
-    res.json({ ime: user.ime, email: user.email, telefon: user.telefon, lokacija: user.lokacija, opis: user.opis || '', nise: user.nise ? JSON.parse(user.nise) : [], slika: user.slika || '', coverSlika: user.cover_slika || '', tip: user.tip || 'prodavac', username: user.username || null, aktivan: user.aktivan !== false });
+    res.json({ ime: user.ime, email: user.email, telefon: user.telefon, lokacija: user.lokacija, opis: user.opis || '', nise: user.nise ? JSON.parse(user.nise) : [], slika: user.slika || '', coverSlika: user.cover_slika || '', tip: user.tip || 'prodavac', username: user.username || null, aktivan: user.aktivan !== false, instagram: user.instagram || '', facebook: user.facebook || '', mrezeOdgovor: !!user.mreze_odgovor, saglasnostObjave: !!user.saglasnost_objave });
   } catch (err) {
     console.error(err);
     res.status(401).json({ error: 'Nevažeći token' });
   }
 });
 
+// ===== DRUŠTVENE MREŽE PRODAVCA (prozor na profilu) =====
+app.post('/profile/mreze', async (req, res) => {
+  const token = req.headers.authorization?.split(' ')[1];
+  if (!token) return res.status(401).json({ error: 'Niste ulogovani' });
+  let decoded;
+  try { decoded = jwt.verify(token, JWT_SECRET); }
+  catch (e) { return res.status(401).json({ error: 'Nevažeći token' }); }
+  try {
+    const b = req.body || {};
+    let ig = null, fb = null;
+    try {
+      ig = normalizujMrezu(b.instagram, 'instagram');
+      fb = normalizujMrezu(b.facebook, 'facebook');
+    } catch (e) { return res.status(400).json({ error: e.message }); }
+    const nemam = b.nemam === true;
+    if (!ig && !fb && !nemam) {
+      return res.status(400).json({ error: 'Upišite Instagram ili Facebook, ili označite "Nemam društvenu mrežu".' });
+    }
+    const saglasnost = b.saglasnost === true;
+    await pool.query(
+      `UPDATE users SET instagram = $1, facebook = $2, mreze_odgovor = TRUE,
+         saglasnost_objave = $3::boolean,
+         saglasnost_vreme = CASE WHEN $3::boolean THEN COALESCE(saglasnost_vreme, NOW()) ELSE NULL END
+       WHERE id = $4`,
+      [ig, fb, saglasnost, decoded.userId]
+    );
+    res.json({ message: 'Sačuvano', instagram: ig, facebook: fb });
+  } catch (err) {
+    console.error('Mreže greška:', err.message);
+    res.status(500).json({ error: 'Greška na serveru' });
+  }
+});
 app.post('/profile/update', async (req, res) => {
   const token = req.headers.authorization?.split(' ')[1];
   if (!token) return res.status(401).json({ error: 'Niste ulogovani' });
@@ -1128,7 +1222,7 @@ app.get('/admin/klikovi-telefon', adminAuth, async (req, res) => {
 
 app.get('/admin/korisnici', adminAuth, async (req, res) => {
   try {
-    const result = await pool.query(`SELECT id, ime, email, telefon, lokacija, nise, tip, username, created_at, slika FROM users ORDER BY created_at DESC`);
+    const result = await pool.query(`SELECT id, ime, email, telefon, lokacija, nise, tip, username, created_at, slika, instagram, facebook, mreze_odgovor, saglasnost_objave FROM users ORDER BY created_at DESC`);
     res.json(result.rows);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });

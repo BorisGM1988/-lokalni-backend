@@ -2386,7 +2386,99 @@ app.delete('/admin/reklama/:parcela', adminAuth, async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 // ===== KRAJ: REKLAMNE PARCELE =====
+// ============================================================================
+// ===== AI DIREKTOR: ZBIRNI IZVEŠTAJ (samo brojevi, bez ličnih podataka) =====
+// Nalepi ovaj blok u server.js, odmah PRE linije:  const port = process.env.PORT || 3000;
+// Zaštićeno tajnim ključem AI_KLJUC (Railway -> Variables). Samo čita, ništa ne menja.
+// Koristi cryptoStat, PLATFORMA_ID, KONTAKT_DOGADJAJI i REKLAME_PARCELA koji su već definisani iznad.
+// ============================================================================
+function aiAuth(req, res, next) {
+  const dobijen = Buffer.from(String(req.headers['x-ai-kljuc'] || ''));
+  const tacan = Buffer.from(String(process.env.AI_KLJUC || ''));
+  if (!tacan.length || dobijen.length !== tacan.length || !cryptoStat.timingSafeEqual(dobijen, tacan)) {
+    return res.status(401).json({ error: 'Neovlašćen pristup' });
+  }
+  next();
+}
 
+app.get('/api/ai-izvestaj', aiAuth, async (req, res) => {
+  try {
+    let dana = parseInt(req.query.dana);
+    if (!dana || dana < 1) dana = 7;
+    if (dana > 90) dana = 90;
+    const AKTIVAN = `(u.tip = 'prodavac' OR u.tip IS NULL) AND u.aktivan IS NOT FALSE`;
+    const PERIOD = `NOW() - make_interval(days => $1::int)`;
+    const red = async (sql, params) => (await pool.query(sql, params)).rows[0];
+
+    const [korisnici, proizvodi, kompletnost, posete, izvori, bezPoseta, poruke, oglasi, reklame, reklameKlikovi, baneri] = await Promise.all([
+      red(`SELECT
+             COUNT(*) FILTER (WHERE ${AKTIVAN})::int AS prodavaca,
+             COUNT(*) FILTER (WHERE u.tip = 'kupac')::int AS kupaca,
+             COUNT(*) FILTER (WHERE u.tip = 'oglasivac')::int AS oglasivaca,
+             COUNT(*) FILTER (WHERE ${AKTIVAN} AND u.created_at > ${PERIOD})::int AS novih_prodavaca,
+             COUNT(*) FILTER (WHERE u.tip = 'kupac' AND u.created_at > ${PERIOD})::int AS novih_kupaca
+           FROM users u`, [dana]),
+      red(`SELECT COUNT(*)::int AS ukupno,
+                  COUNT(*) FILTER (WHERE created_at > ${PERIOD})::int AS novih
+           FROM proizvodi`, [dana]),
+      red(`SELECT
+             COUNT(*) FILTER (WHERE t.slika IS NULL OR t.slika = '')::int AS bez_profilne_slike,
+             COUNT(*) FILTER (WHERE t.n_proizvoda = 0)::int AS bez_proizvoda,
+             COUNT(*) FILTER (WHERE t.instagram IS NOT NULL OR t.facebook IS NOT NULL)::int AS sa_drustvenom_mrezom,
+             COUNT(*) FILTER (WHERE COALESCE(t.mreze_odgovor, FALSE) = FALSE AND t.instagram IS NULL AND t.facebook IS NULL)::int AS nije_odgovorilo_o_mrezama,
+             COUNT(*) FILTER (WHERE t.saglasnost_objave IS TRUE)::int AS dalo_saglasnost_za_objavu
+           FROM (SELECT u.slika, u.instagram, u.facebook, u.mreze_odgovor, u.saglasnost_objave,
+                        (SELECT COUNT(*) FROM proizvodi p WHERE p."userId" = u.id) AS n_proizvoda
+                 FROM users u WHERE ${AKTIVAN}) t`),
+      red(`SELECT
+             COUNT(*) FILTER (WHERE tip = 'profil')::int AS pregleda_profila,
+             COUNT(*) FILTER (WHERE tip = 'proizvod')::int AS pregleda_tezgi,
+             COUNT(*) FILTER (WHERE tip = ANY($2::text[]))::int AS kontakata,
+             COUNT(*) FILTER (WHERE tip = 'telefon')::int AS klikova_na_telefon,
+             COUNT(DISTINCT visitor_id)::int AS jedinstvenih_posetilaca
+           FROM dogadjaji WHERE created_at > ${PERIOD}`, [dana, KONTAKT_DOGADJAJI]),
+      pool.query(`SELECT COALESCE(izvor, 'direktno') AS izvor, COUNT(*)::int AS broj
+                  FROM dogadjaji WHERE tip = 'profil' AND created_at > ${PERIOD}
+                  GROUP BY 1 ORDER BY broj DESC`, [dana]),
+      red(`SELECT COUNT(*)::int AS broj FROM users u
+           WHERE ${AKTIVAN} AND NOT EXISTS (
+             SELECT 1 FROM dogadjaji d WHERE d.prodavac_id = u.id AND d.tip = 'profil' AND d.created_at > ${PERIOD})`, [dana]),
+      red(`SELECT COUNT(*)::int AS broj FROM poruke WHERE od_user_id <> $2::int AND created_at > ${PERIOD}`, [dana, PLATFORMA_ID]),
+      red(`SELECT
+             COUNT(*) FILTER (WHERE aktivan = TRUE AND istice > NOW())::int AS aktivnih,
+             COUNT(*) FILTER (WHERE created_at > ${PERIOD})::int AS novih,
+             COUNT(*) FILTER (WHERE aktivan = TRUE AND istice > NOW() AND istaknut_do > NOW())::int AS istaknutih,
+             COUNT(*) FILTER (WHERE aktivan = TRUE AND istice > NOW() AND prijave > 0)::int AS prijavljenih
+           FROM oglasi`, [dana]),
+      red(`SELECT
+             COUNT(*) FILTER (WHERE vazi_do IS NULL OR vazi_do >= CURRENT_DATE)::int AS zauzeto,
+             COUNT(*) FILTER (WHERE vazi_do >= CURRENT_DATE AND vazi_do <= CURRENT_DATE + 30)::int AS istice_u_30_dana
+           FROM reklame WHERE parcela BETWEEN 1 AND $1::int`, [REKLAME_PARCELA]),
+      red(`SELECT COUNT(*)::int AS broj FROM reklame_klikovi WHERE created_at > ${PERIOD}`, [dana]),
+      red(`SELECT COUNT(*)::int AS broj FROM baner_klikovi WHERE created_at > ${PERIOD}`, [dana])
+    ]);
+
+    res.json({
+      period_dana: dana,
+      generisano: new Date().toISOString(),
+      napomena: 'Pregled profila = otvorena stranica prodavca. Kontakt = klik na telefon, Viber, WhatsApp ili poruka. Kontakt nije potvrđena prodaja.',
+      korisnici,
+      proizvodi,
+      kompletnost_profila_prodavaca: kompletnost,
+      posete: { ...posete, prodavaca_bez_ijedne_posete: bezPoseta.broj,
+                izvori_pregleda_profila: Object.fromEntries(izvori.rows.map(r => [r.izvor, r.broj])) },
+      poruke_izmedju_korisnika: poruke.broj,
+      oglasnik: oglasi,
+      reklame: { ukupno_parcela: REKLAME_PARCELA, zauzeto: reklame.zauzeto, slobodno: REKLAME_PARCELA - reklame.zauzeto,
+                 istice_u_30_dana: reklame.istice_u_30_dana, klikova_na_reklame: reklameKlikovi.broj },
+      klikova_na_banere_oglasnika: baneri.broj
+    });
+  } catch (err) {
+    console.error('AI izveštaj greška:', err.message);
+    res.status(500).json({ error: 'Greška na serveru' });
+  }
+});
+// ===== KRAJ: AI IZVEŠTAJ =====
 const port = process.env.PORT || 3000;
 app.listen(port, () => {
   console.log(`Server startovan na portu ${port}`);

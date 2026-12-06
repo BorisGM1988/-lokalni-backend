@@ -2479,6 +2479,46 @@ app.get('/api/ai-izvestaj', aiAuth, async (req, res) => {
   }
 });
 // ===== KRAJ: AI IZVEŠTAJ =====
+// ===== TEMA POČETNE STRANE (praznični skinovi; bira se u admin panelu) =====
+const TEME_DOZVOLJENE = ['auto', 'iskljuceno', 'nova-godina', 'dan-drzavnosti', 'osmi-mart', 'uskrs', 'prvi-maj'];
+let temaKes = null, temaKesVreme = 0;
+
+(async () => {
+  try {
+    await pool.query(`CREATE TABLE IF NOT EXISTS podesavanja (
+      kljuc TEXT PRIMARY KEY,
+      vrednost TEXT NOT NULL,
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    )`);
+  } catch (err) { console.error('Greška pri pravljenju tabele podesavanja:', err.message); }
+})();
+
+// Javno: koja je tema izabrana (ako baza ne odgovori, vraća 'auto', pa sajt bira po datumu)
+app.get('/tema', async (req, res) => {
+  try {
+    if (!temaKes || Date.now() - temaKesVreme > 30000) {
+      const r = await pool.query(`SELECT vrednost FROM podesavanja WHERE kljuc = 'tema'`);
+      temaKes = (r.rows[0] && TEME_DOZVOLJENE.includes(r.rows[0].vrednost)) ? r.rows[0].vrednost : 'auto';
+      temaKesVreme = Date.now();
+    }
+    res.setHeader('Cache-Control', 'public, max-age=30');
+    res.json({ tema: temaKes });
+  } catch (err) { res.json({ tema: 'auto' }); }
+});
+
+// Admin: promena teme
+app.put('/admin/tema', adminAuth, async (req, res) => {
+  try {
+    const tema = ((req.body || {}).tema || '').toString();
+    if (!TEME_DOZVOLJENE.includes(tema)) return res.status(400).json({ error: 'Nepoznata tema' });
+    await pool.query(
+      `INSERT INTO podesavanja (kljuc, vrednost) VALUES ('tema', $1)
+       ON CONFLICT (kljuc) DO UPDATE SET vrednost = EXCLUDED.vrednost, updated_at = NOW()`, [tema]);
+    temaKes = null;
+    res.json({ message: 'Tema je sačuvana' });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// ===== KRAJ: TEMA POČETNE STRANE =====
 const port = process.env.PORT || 3000;
 app.listen(port, () => {
   console.log(`Server startovan na portu ${port}`);

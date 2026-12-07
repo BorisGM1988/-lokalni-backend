@@ -2519,6 +2519,49 @@ app.put('/admin/tema', adminAuth, async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 // ===== KRAJ: TEMA POČETNE STRANE =====
+// ===== ZAHTEV ZA ISTICANJE OGLASA (oglašivač klikne "Pošalji zahtev"; admin dobija mejl i push) =====
+(async () => {
+  try { await pool.query(`ALTER TABLE oglasi ADD COLUMN IF NOT EXISTS istaknut_zahtev TIMESTAMPTZ`); }
+  catch (err) { console.error('Greška pri dodavanju kolone istaknut_zahtev:', err.message); }
+})();
+
+app.post('/oglasi/:id/zahtev-isticanja', async (req, res) => {
+  const k = oglasKorisnik(req);
+  if (!k) return res.status(401).json({ error: 'Niste ulogovani' });
+  try {
+    const r = await pool.query(
+      `SELECT o.id, o.naslov, o.telefon, o.istaknut_zahtev, u.ime, u.email
+       FROM oglasi o JOIN users u ON u.id = o.user_id
+       WHERE o.id = $1 AND o.user_id = $2 AND o.aktivan = TRUE AND o.istice > NOW()`,
+      [parseInt(req.params.id) || 0, k.userId]);
+    const o = r.rows[0];
+    if (!o) return res.status(404).json({ error: 'Oglas nije pronađen' });
+    // isti oglas se ne prijavljuje češće od jednom na sat
+    if (o.istaknut_zahtev && Date.now() - new Date(o.istaknut_zahtev).getTime() < 60 * 60 * 1000) {
+      return res.json({ message: 'Zahtev je već poslat. Javićemo vam se u najkraćem roku.' });
+    }
+    await pool.query(`UPDATE oglasi SET istaknut_zahtev = NOW() WHERE id = $1`, [o.id]);
+    res.json({ message: 'Zahtev je poslat. Javićemo vam se u najkraćem roku.' });
+
+    // obaveštenje ide u pozadini, posle odgovora korisniku
+    brevoPosaljiMejl(
+      'lokalniplodovi@gmail.com',
+      `⭐ Zahtev za isticanje oglasa #${o.id}`,
+      `<div style="font-family:Arial,sans-serif;max-width:500px;margin:0 auto;padding:20px;">
+        <h2 style="color:#2e7d32;">⭐ Zahtev za isticanje oglasa</h2>
+        <p><strong>${escapeHtmlStat(o.naslov)}</strong> (oglas #${o.id})</p>
+        <p>Oglašivač: ${escapeHtmlStat(o.ime || '')}<br>Email: ${escapeHtmlStat(o.email || '')}<br>Telefon na oglasu: ${escapeHtmlStat(o.telefon || '')}</p>
+        <p>Posle uplate: admin panel, tab Oglasnik, zvezdica kod tog oglasa.</p>
+        <a href="https://lokalniplodovi.rs/oglasnik.html#oglas-${o.id}" style="display:inline-block;background:#2e7d32;color:white;padding:12px 24px;border-radius:8px;text-decoration:none;margin-top:10px;">Otvori oglas</a>
+      </div>`
+    ).catch(e => console.error('Mejl za isticanje greška:', e.message));
+    posaljiPushNotifikaciju(PLATFORMA_ID, '⭐ Zahtev za isticanje oglasa', String(o.naslov).substring(0, 80), '/admin').catch(() => {});
+  } catch (err) {
+    console.error('Zahtev za isticanje greška:', err.message);
+    if (!res.headersSent) res.status(500).json({ error: 'Greška na serveru' });
+  }
+});
+// ===== KRAJ: ZAHTEV ZA ISTICANJE =====
 const port = process.env.PORT || 3000;
 app.listen(port, () => {
   console.log(`Server startovan na portu ${port}`);

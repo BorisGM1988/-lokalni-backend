@@ -1543,7 +1543,7 @@ app.post('/oglasi/:id/prijavi', async (req, res) => {
 app.get('/admin/oglasi', adminAuth, async (req, res) => {
   try {
     const r = await pool.query(`SELECT o.*, u.ime as "autorIme", u.email as "autorEmail" FROM oglasi o JOIN users u ON o.user_id = u.id ORDER BY o.prijave DESC, o.created_at DESC`);
-    res.json(r.rows.map(x => ({ ...oglasZaPrikaz(x, true), autorEmail: x.autorEmail, telefon: x.telefon, prijave: x.prijave, skinut: x.aktivan === false, istekao: new Date(x.istice) <= new Date(), istaknutDo: x.istaknut_do })));
+    res.json(r.rows.map(x => ({ ...oglasZaPrikaz(x, true), autorEmail: x.autorEmail, telefon: x.telefon, prijave: x.prijave, skinut: x.aktivan === false, istekao: new Date(x.istice) <= new Date(), istaknutDo: x.istaknut_do, zahtevIsticanja: x.istaknut_zahtev })));
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -1567,7 +1567,7 @@ app.post('/admin/oglas/:id/istakni', adminAuth, async (req, res) => {
   try {
     const r = await pool.query(
       `UPDATE oglasi SET
-         istaknut_do = GREATEST(COALESCE(istaknut_do, NOW()), NOW()) + make_interval(days => $2::int),
+         istaknut_zahtev = NULL, istaknut_do = GREATEST(COALESCE(istaknut_do, NOW()), NOW()) + make_interval(days => $2::int),
          istice = GREATEST(istice, GREATEST(COALESCE(istaknut_do, NOW()), NOW()) + make_interval(days => $2::int))
        WHERE id = $1 RETURNING istaknut_do`,
       [parseInt(req.params.id) || 0, dana]
